@@ -272,6 +272,9 @@ pub struct ColorsFileStamp {
 
 pub fn read_colors_stamp(path: &Path) -> Option<ColorsFileStamp> {
     let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
     let modified = meta.modified().ok()?;
     #[cfg(unix)]
     {

@@ -20,6 +20,7 @@ pub fn render_subcard(
         .bg(theme.surface_container_high)
         .border_1()
         .border_color(theme.outline_variant)
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(8.))

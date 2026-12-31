@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
-use crate::config::default_aiud_config_file;
+use crate::config::{default_aiud_config_file, read_owner_only_file_bounded};
 
 const MAX_SECRETS_FILE_BYTES: u64 = 1024 * 1024;
 
@@ -19,7 +18,9 @@ pub enum SecretsError {
         #[source]
         source: std::io::Error,
     },
-    #[error("Insecure permissions on {path} (expected 0600)")]
+    #[error(
+        "Insecure permissions on {path} (must not be accessible by group or others, e.g. 0600)"
+    )]
     InsecurePermissions { path: PathBuf },
     #[error("Invalid JSON in secrets file {path}: {source}")]
     Parse {
@@ -54,76 +55,20 @@ pub fn load_secret_value(
         None => default_secrets_path().ok_or(SecretsError::NoPath)?,
     };
 
-    let sym_meta = fs::symlink_metadata(&path).map_err(|source| SecretsError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
-        return Err(SecretsError::Io {
-            path,
-            source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "secrets file must be a regular non-symlink file",
-            ),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if sym_meta.permissions().mode() & 0o077 != 0 {
-            return Err(SecretsError::InsecurePermissions { path });
+    let bytes = read_owner_only_file_bounded(&path, MAX_SECRETS_FILE_BYTES).map_err(|source| {
+        if source.kind() == io::ErrorKind::PermissionDenied {
+            SecretsError::InsecurePermissions { path: path.clone() }
+        } else {
+            SecretsError::Io {
+                path: path.clone(),
+                source,
+            }
         }
-    }
-
-    let file = File::open(&path).map_err(|source| SecretsError::Io {
-        path: path.clone(),
-        source,
     })?;
-    let fd_meta = file.metadata().map_err(|source| SecretsError::Io {
+    let raw = String::from_utf8(bytes).map_err(|e| SecretsError::Io {
         path: path.clone(),
-        source,
+        source: io::Error::new(io::ErrorKind::InvalidData, e),
     })?;
-    if !fd_meta.is_file() || fd_meta.len() > MAX_SECRETS_FILE_BYTES {
-        return Err(SecretsError::Io {
-            path,
-            source: io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "secrets file must be a regular file <= 1 MiB",
-            ),
-        });
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if (fd_meta.dev(), fd_meta.ino()) != (sym_meta.dev(), sym_meta.ino()) {
-            return Err(SecretsError::Io {
-                path,
-                source: io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "secrets file changed concurrently while opening",
-                ),
-            });
-        }
-        if fd_meta.permissions().mode() & 0o077 != 0 {
-            return Err(SecretsError::InsecurePermissions { path });
-        }
-    }
-
-    let mut raw = String::new();
-    file.take(MAX_SECRETS_FILE_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|source| SecretsError::Io {
-            path: path.clone(),
-            source,
-        })?;
-    if raw.len() as u64 > MAX_SECRETS_FILE_BYTES {
-        return Err(SecretsError::Io {
-            path,
-            source: io::Error::new(io::ErrorKind::InvalidData, "secrets file exceeds 1 MiB"),
-        });
-    }
     let map: HashMap<String, serde_json::Value> =
         serde_json::from_str(&raw).map_err(|source| SecretsError::Parse {
             path: path.clone(),

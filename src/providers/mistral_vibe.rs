@@ -1,4 +1,3 @@
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -13,8 +12,8 @@ use crate::domain::{
     validate_raw_output,
 };
 use crate::providers::{
-    ProviderError, ProviderFetcher, build_http_agent, clamp_finite_percent, http_deadline,
-    map_ureq_error, remaining_timeout,
+    ProviderError, ProviderFetcher, clamp_finite_percent, http_deadline, map_ureq_error,
+    read_api_response_optional, remaining_timeout, sanitize_untrusted_text, shared_http_agent,
 };
 
 const DEFAULT_MISTRAL_API_BASE: &str = "https://api.mistral.ai";
@@ -75,16 +74,16 @@ struct BudgetWindow {
 impl ProviderFetcher for MistralVibeFetcher {
     fn fetch(&self, timeout: Duration) -> Result<ProviderData, ProviderError> {
         let deadline = http_deadline(timeout);
-        let agent = build_http_agent(timeout);
         let bearer = match self.secret_key.as_deref() {
             Some(key_name) => load_secret_value(key_name, self.secrets_path.as_deref())?,
             None => resolve_mistral_api_key(deadline, timeout)?,
         };
+        let agent = shared_http_agent();
         let api_base = DEFAULT_MISTRAL_API_BASE.trim_end_matches('/');
         let budget_timeout = remaining_timeout(deadline, timeout)?;
 
         let budget_body = get_mistral_json(
-            &agent,
+            agent,
             &format!("{api_base}/v1/billing/budget"),
             &bearer,
             budget_timeout,
@@ -100,7 +99,7 @@ fn get_mistral_json(
     bearer: &str,
     timeout: Duration,
 ) -> Result<Option<String>, ProviderError> {
-    let mut resp = agent
+    let resp = agent
         .get(url)
         .config()
         .timeout_global(Some(timeout))
@@ -109,31 +108,7 @@ fn get_mistral_json(
         .header("Accept", "application/json")
         .call()
         .map_err(|e| map_ureq_error("Mistral", &e, timeout))?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| ProviderError::Network(format!("Mistral response read failed: {e}")))?;
-
-    if status == 401 || status == 403 {
-        return Err(ProviderError::Unauthorized(format!(
-            "Mistral token unauthorized (HTTP {status})"
-        )));
-    }
-    if status == 429 {
-        return Err(ProviderError::RateLimited(
-            "Mistral billing endpoint rate limited (HTTP 429)".into(),
-        ));
-    }
-    if status == 404 {
-        return Ok(None);
-    }
-    if !(200..300).contains(&status) {
-        return Err(ProviderError::Network(format!(
-            "Mistral returned HTTP {status}"
-        )));
-    }
-    Ok(Some(body))
+    read_api_response_optional(resp, "Mistral", true)
 }
 
 pub fn parse_mistral_billing_json(budget_raw: Option<&str>) -> Result<ProviderData, ProviderError> {
@@ -153,7 +128,7 @@ pub fn parse_mistral_billing_json(budget_raw: Option<&str>) -> Result<ProviderDa
         let mut vibe_populated = false;
 
         if let Some(vibe) = resp.vibe_budget
-            && let Some(group) = build_budget_group("Vibe", vibe)
+            && let Some(group) = build_budget_group("Vibe", vibe)?
         {
             vibe_populated = true;
             groups.push(group);
@@ -161,7 +136,7 @@ pub fn parse_mistral_billing_json(budget_raw: Option<&str>) -> Result<ProviderDa
 
         if (!merged || !vibe_populated)
             && let Some(api) = resp.api_budget
-            && let Some(group) = build_budget_group("API", api)
+            && let Some(group) = build_budget_group("API", api)?
         {
             api_group_present = true;
             groups.push(group);
@@ -170,7 +145,7 @@ pub fn parse_mistral_billing_json(budget_raw: Option<&str>) -> Result<ProviderDa
 
     if groups.is_empty() {
         return Err(ProviderError::Unavailable(
-            "Mistral billing endpoints unavailable".into(),
+            "Mistral billing endpoint unavailable".into(),
         ));
     }
 
@@ -201,14 +176,17 @@ fn sanitize_optional_timestamp(label: &str, raw: Option<String>) -> Option<Strin
     } else {
         tracing::warn!(
             window = label,
-            raw = trimmed,
+            raw = %sanitize_untrusted_text(trimmed, 96),
             "Ignoring invalid Mistral reset timestamp"
         );
         None
     }
 }
 
-fn build_budget_group(group_title: &str, detail: BudgetDetail) -> Option<RawUsageGroup> {
+fn build_budget_group(
+    group_title: &str,
+    detail: BudgetDetail,
+) -> Result<Option<RawUsageGroup>, ProviderError> {
     let has_allowance = detail
         .included
         .unwrap_or_else(|| detail.initial_budget.is_some_and(|v| v > 0.0));
@@ -242,11 +220,12 @@ fn build_budget_group(group_title: &str, detail: BudgetDetail) -> Option<RawUsag
                         }
                     }
                     _ => {
-                        let pct = if w.usage_percentage.is_finite() {
-                            clamp_finite_percent(w.usage_percentage)
-                        } else {
-                            0.0
-                        };
+                        if !w.usage_percentage.is_finite() || w.usage_percentage < 0.0 {
+                            return Err(ProviderError::Parse(format!(
+                                "Invalid Mistral usage_percentage for window '{title}'"
+                            )));
+                        }
+                        let pct = clamp_finite_percent(w.usage_percentage);
                         RawUsageItem::Bar {
                             title,
                             description: None,
@@ -263,14 +242,20 @@ fn build_budget_group(group_title: &str, detail: BudgetDetail) -> Option<RawUsag
             }
         } else {
             let resets_at = sanitize_optional_timestamp("Month", detail.reset_at);
-            let safe_pct = if detail.usage_percentage.is_finite() {
-                detail.usage_percentage.max(0.0)
-            } else {
-                0.0
-            };
+            if !detail.usage_percentage.is_finite() || detail.usage_percentage < 0.0 {
+                return Err(ProviderError::Parse(
+                    "Invalid Mistral usage_percentage for Month".into(),
+                ));
+            }
+            let safe_pct = detail.usage_percentage;
             let item = match detail.initial_budget {
                 Some(max) if max.is_finite() && max > 0.0 => {
                     let used = (safe_pct / 100.0) * max;
+                    if !used.is_finite() {
+                        return Err(ProviderError::Parse(
+                            "Mistral usage calculation overflowed".into(),
+                        ));
+                    }
                     RawUsageItem::Bar {
                         title: "Month".to_string(),
                         description: None,
@@ -301,14 +286,14 @@ fn build_budget_group(group_title: &str, detail: BudgetDetail) -> Option<RawUsag
     }
 
     if items.is_empty() {
-        return None;
+        return Ok(None);
     }
 
-    Some(RawUsageGroup {
+    Ok(Some(RawUsageGroup {
         title: group_title.to_string(),
         description: None,
         items,
-    })
+    }))
 }
 
 fn capitalize_window_name(name: &str) -> String {
@@ -327,11 +312,16 @@ fn vibe_home_dir() -> Option<PathBuf> {
     if let Some(vh) = std::env::var_os("VIBE_HOME")
         && !vh.is_empty()
     {
-        return Some(PathBuf::from(vh));
+        let p = PathBuf::from(vh);
+        if p.is_absolute() {
+            return Some(p);
+        }
     }
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
-        .map(|h| PathBuf::from(h).join(".vibe"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".vibe"))
 }
 
 struct KeyringInflightGuard(&'static AtomicUsize);
@@ -422,6 +412,49 @@ fn parse_dotenv_value(raw: &str) -> Option<String> {
     }
 }
 
+pub fn read_mistral_dotenv_key(env_path: &Path) -> Result<Option<String>, ProviderError> {
+    let bytes = match read_owner_only_file_bounded(env_path, 1024 * 1024) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            tracing::warn!(path = %env_path.display(), error = %err, "Ignoring unreadable Mistral .env file");
+            return Err(ProviderError::Secrets(
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    crate::config::SecretsError::InsecurePermissions {
+                        path: env_path.to_path_buf(),
+                    }
+                } else {
+                    crate::config::SecretsError::Io {
+                        path: env_path.to_path_buf(),
+                        source: err,
+                    }
+                },
+            ));
+        }
+    };
+    let dotenv = String::from_utf8(bytes).map_err(|e| {
+        ProviderError::Parse(format!("Invalid UTF-8 in {}: {e}", env_path.display()))
+    })?;
+    let mut found = None;
+    for line in dotenv.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        let body = trimmed
+            .strip_prefix("export ")
+            .map(str::trim)
+            .unwrap_or(trimmed);
+        if let Some((k, v)) = body.split_once('=')
+            && k.trim() == "MISTRAL_API_KEY"
+            && let Some(val) = parse_dotenv_value(v)
+        {
+            found = Some(val);
+        }
+    }
+    Ok(found)
+}
+
 fn resolve_api_key(
     vibe_home: Option<&Path>,
     deadline: Instant,
@@ -429,22 +462,8 @@ fn resolve_api_key(
 ) -> Result<Option<String>, ProviderError> {
     if let Some(home) = vibe_home {
         let env_path = home.join(".env");
-        if is_safe_secret_file(&env_path)
-            && let Ok(bytes) = read_owner_only_file_bounded(&env_path, 1024 * 1024)
-            && let Ok(dotenv) = String::from_utf8(bytes)
-        {
-            for line in dotenv.lines() {
-                let trimmed = line.trim();
-                if trimmed.starts_with('#') || trimmed.is_empty() {
-                    continue;
-                }
-                if let Some((k, v)) = trimmed.split_once('=')
-                    && k.trim() == "MISTRAL_API_KEY"
-                    && let Some(val) = parse_dotenv_value(v)
-                {
-                    return Ok(Some(val));
-                }
-            }
+        if let Some(val) = read_mistral_dotenv_key(&env_path)? {
+            return Ok(Some(val));
         }
     }
     let rem = remaining_timeout(deadline, total_timeout)?.min(Duration::from_secs(2));
@@ -454,23 +473,4 @@ fn resolve_api_key(
         return Ok(Some(secret.trim().to_string()));
     }
     Ok(None)
-}
-
-fn is_safe_secret_file(path: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        tracing::warn!(path = %path.display(), "Ignoring secret file that is a symlink or non-regular file");
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o077 != 0 {
-            tracing::warn!(path = %path.display(), "Ignoring secret file with insecure permissions (expected 0600)");
-            return false;
-        }
-    }
-    true
 }

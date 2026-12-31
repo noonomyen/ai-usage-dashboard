@@ -7,7 +7,8 @@
     clippy::print_stderr
 )]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -25,6 +26,7 @@ use aiud::config::{
     HorizontalAnchor, LayoutDirection, PositionConfig, PositionMode, ThemeMode, ThemePreference,
     VerticalAnchor, load_config, resolve_colors_path, resolve_secrets_path,
 };
+use aiud::providers::terminate_active_children;
 use aiud::ui::DashboardView;
 use aiud::ui::theme::DashboardTheme;
 
@@ -44,9 +46,21 @@ struct CliArgs {
     fixed_size: Option<(f32, f32)>,
 }
 
-fn next_flag_value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
+fn next_flag_value_os(
+    args: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+) -> Result<OsString, String> {
     args.next()
         .ok_or_else(|| format!("Missing value for flag '{flag}'"))
+}
+
+fn next_flag_value(
+    args: &mut impl Iterator<Item = OsString>,
+    flag: &str,
+) -> Result<String, String> {
+    next_flag_value_os(args, flag)?
+        .into_string()
+        .map_err(|_| format!("Invalid UTF-8 value for flag '{flag}'"))
 }
 
 fn write_help_or_version(text: &str) {
@@ -54,7 +68,7 @@ fn write_help_or_version(text: &str) {
 }
 
 fn parse_args() -> Result<CliAction, String> {
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os().skip(1);
     let mut out = CliArgs {
         config_path: None,
         mock: false,
@@ -66,8 +80,11 @@ fn parse_args() -> Result<CliAction, String> {
         fixed_size: None,
     };
 
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
+    while let Some(arg_os) = args.next() {
+        let arg = arg_os
+            .to_str()
+            .ok_or_else(|| format!("Unknown CLI argument '{}'", arg_os.to_string_lossy()))?;
+        match arg {
             "-h" | "--help" => {
                 write_help_or_version(
                     "AI Usage Dashboard (aiud)\n\
@@ -91,7 +108,7 @@ fn parse_args() -> Result<CliAction, String> {
                 return Ok(CliAction::ExitSuccess);
             }
             "--config" => {
-                let p = next_flag_value(&mut args, "--config")?;
+                let p = next_flag_value_os(&mut args, "--config")?;
                 out.config_path = Some(PathBuf::from(p));
             }
             "--mock" => out.mock = true,
@@ -202,7 +219,22 @@ fn main() -> ExitCode {
         }
     };
 
-    let scope = InstanceScope::from_runtime(cli.config_path.as_deref(), cli.mock);
+    let mut config = match load_config(cli.config_path.as_deref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to load configuration");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let scope = match InstanceScope::from_runtime(cli.config_path.as_deref(), cli.mock) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to resolve single-instance scope");
+            let _ = writeln!(std::io::stderr(), "Error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let instance_mutex = match acquire_or_toggle(&scope) {
         Ok(InstanceAcquire::Primary(mutex)) => mutex,
         Ok(InstanceAcquire::ToggledExisting) => return ExitCode::SUCCESS,
@@ -212,11 +244,11 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    let mut config = match load_config(cli.config_path.as_deref()) {
-        Ok(cfg) => cfg,
+    let (toggle_signal, ipc_handle) = match instance_mutex.spawn_toggle_listener() {
+        Ok(pair) => pair,
         Err(err) => {
-            tracing::error!(error = %err, "Failed to load configuration");
+            tracing::error!(error = %err, "Failed to start single-instance IPC listener");
+            let _ = writeln!(std::io::stderr(), "Error: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -264,6 +296,7 @@ fn main() -> ExitCode {
     let scroll_bottom = cli.scroll_bottom;
     let exit_code = Rc::new(Cell::new(ExitCode::SUCCESS));
     let exit_code_for_app = Rc::clone(&exit_code);
+    let toggle_signal_for_app = Rc::new(RefCell::new(Some(toggle_signal)));
 
     gpui_platform::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _window_id| {
@@ -273,19 +306,20 @@ fn main() -> ExitCode {
         })
         .detach();
 
-        let (toggle_signal, _ipc_thread) = instance_mutex.spawn_toggle_listener();
-        cx.spawn(async move |cx| {
-            toggle_signal.notified().await;
-            cx.update(|cx| {
-                for handle in cx.windows() {
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
-                }
-                cx.quit();
-            });
-        })
-        .detach();
+        if let Some(signal) = toggle_signal_for_app.borrow_mut().take() {
+            cx.spawn(async move |cx| {
+                signal.notified().await;
+                cx.update(|cx| {
+                    for handle in cx.windows() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    cx.quit();
+                });
+            })
+            .detach();
+        }
 
         let display_bounds = cx
             .primary_display()
@@ -362,6 +396,9 @@ fn main() -> ExitCode {
         })
         .detach();
     });
+
+    ipc_handle.shutdown_and_join();
+    terminate_active_children();
 
     exit_code.get()
 }

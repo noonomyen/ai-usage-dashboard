@@ -100,6 +100,13 @@ fn read_file_bounded_internal(
     require_owner_only: bool,
 ) -> io::Result<Vec<u8>> {
     let sym_meta = if allow_symlink {
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "path must resolve to a regular file",
+            ));
+        }
         None
     } else {
         let meta = fs::symlink_metadata(path)?;
@@ -115,7 +122,7 @@ fn read_file_bounded_internal(
             if meta.permissions().mode() & 0o077 != 0 {
                 return Err(io::Error::new(
                     ErrorKind::PermissionDenied,
-                    "secret file must have 0600 permissions",
+                    "secret file must not be accessible by group or others (e.g. 0600)",
                 ));
             }
         }
@@ -145,7 +152,7 @@ fn read_file_bounded_internal(
         if require_owner_only && fd_meta.permissions().mode() & 0o077 != 0 {
             return Err(io::Error::new(
                 ErrorKind::PermissionDenied,
-                "secret file must have 0600 permissions",
+                "secret file must not be accessible by group or others (e.g. 0600)",
             ));
         }
     }
@@ -272,12 +279,22 @@ pub fn validate_config(cfg: &AppConfig) -> Result<(), ConfigError> {
                 "providers[{idx}].secret_key cannot be empty when specified"
             )));
         }
-        if let ProviderConfig::Custom(custom) = p
-            && custom.command.trim().is_empty()
-        {
-            return Err(ConfigError::Validation(format!(
-                "providers[{idx}].command cannot be empty for custom provider"
-            )));
+        if let ProviderConfig::Custom(custom) = p {
+            if custom.command.trim().is_empty() {
+                return Err(ConfigError::Validation(format!(
+                    "providers[{idx}].command cannot be empty for custom provider"
+                )));
+            }
+            if custom.command.contains('\0') {
+                return Err(ConfigError::Validation(format!(
+                    "providers[{idx}].command must not contain NUL bytes"
+                )));
+            }
+            if custom.args.iter().any(|arg| arg.contains('\0')) {
+                return Err(ConfigError::Validation(format!(
+                    "providers[{idx}].args must not contain NUL bytes"
+                )));
+            }
         }
     }
     Ok(())

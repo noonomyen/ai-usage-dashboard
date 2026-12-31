@@ -211,10 +211,12 @@ fn render_all_mock_window_screenshots() {
     let out_dir = std::env::var_os("TEST_AIUD_SCREENSHOT_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/aiud/screenshots"));
+        .unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("aiud-screenshots-{}", std::process::id()))
+        });
     std::fs::create_dir_all(&out_dir).expect("create screenshot output dir");
 
-    let cfg_dir = PathBuf::from(format!("/tmp/aiud/test-cfg-{}", std::process::id()));
+    let cfg_dir = std::env::temp_dir().join(format!("aiud-test-cfg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cfg_dir);
     std::fs::create_dir_all(&cfg_dir).expect("create temp config dir");
     let _visual_guard = TempVisualGuard {
@@ -433,9 +435,24 @@ fn render_all_mock_window_screenshots() {
     if nvidia_icd.exists() {
         second_cmd.env("VK_ICD_FILENAMES", nvidia_icd);
     }
-    let second_status = second_cmd
-        .status()
+    let mut second_child = second_cmd
+        .spawn()
         .expect("spawn second aiud invocation for toggle");
+    let second_deadline = Instant::now() + Duration::from_secs(5);
+    let second_status = loop {
+        if let Some(status) = second_child
+            .try_wait()
+            .expect("poll second aiud invocation")
+        {
+            break status;
+        }
+        if Instant::now() >= second_deadline {
+            let _ = second_child.kill();
+            let _ = second_child.wait();
+            panic!("Second aiud toggle invocation timed out");
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
     assert!(
         second_status.success(),
         "Second aiud toggle invocation failed: {second_status}"

@@ -171,7 +171,14 @@ fn hsla_to_hex(color: Hsla) -> String {
 }
 
 fn render_svg_bytes(bytes: &[u8]) -> Option<RenderImage> {
-    let opt = usvg::Options::default();
+    let opt = usvg::Options {
+        resources_dir: None,
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    };
     let tree = usvg::Tree::from_data(bytes, &opt).ok()?;
     let mut pixmap = Pixmap::new(ICON_RASTER_PX, ICON_RASTER_PX)?;
 

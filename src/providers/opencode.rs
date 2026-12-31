@@ -10,8 +10,9 @@ use crate::domain::{
     validate_raw_output,
 };
 use crate::providers::{
-    ProviderError, ProviderFetcher, build_http_agent, clamp_finite_percent, http_deadline,
-    map_ureq_error, read_api_response, remaining_timeout,
+    ProviderError, ProviderFetcher, clamp_finite_percent, http_deadline, json_type_name,
+    map_ureq_error, read_api_response, read_api_response_optional, remaining_timeout,
+    sanitize_untrusted_text, shared_http_agent,
 };
 
 const OPENCODE_GO_USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
@@ -31,13 +32,13 @@ impl OpencodeFetcher {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct AuthFile {
     #[serde(rename = "opencode-go")]
     opencode_go: Option<OpencodeAuthEntry>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct OpencodeAuthEntry {
     #[serde(rename = "type")]
     auth_type: Option<String>,
@@ -91,7 +92,7 @@ impl ProviderFetcher for OpencodeFetcher {
         };
 
         let deadline = http_deadline(timeout);
-        let agent = build_http_agent(timeout);
+        let agent = shared_http_agent();
         let usage_timeout = remaining_timeout(deadline, timeout)?;
         let resp = agent
             .get(OPENCODE_GO_USAGE_URL)
@@ -116,69 +117,73 @@ impl ProviderFetcher for OpencodeFetcher {
                 .header("Accept", "application/json")
                 .call()
             {
-                Ok(mut b_resp) if (200..300).contains(&b_resp.status().as_u16()) => {
-                    match b_resp.body_mut().read_to_string() {
-                        Ok(b_body) => {
-                            match serde_json::from_str::<Vec<OpencodeBudgetRule>>(&b_body) {
-                                Ok(rules) => {
-                                    if let Some(ref mut items) = raw.items {
-                                        for rule in rules {
-                                            if rule.limit_dollars.is_finite()
-                                                && rule.limit_dollars > 0.0
-                                                && rule.spent_dollars.is_finite()
-                                                && rule.spent_dollars >= 0.0
-                                            {
-                                                let label = match rule.scope.as_deref() {
-                                                    Some(s) if !s.trim().is_empty() => {
-                                                        format!("Budget ({})", s.trim())
-                                                    }
-                                                    _ => "Budget".to_string(),
-                                                };
-                                                let resets_at = match parse_flexible_timestamp(
-                                                    &label,
-                                                    rule.resets_at.as_ref(),
-                                                ) {
-                                                    Ok(Some(ts_raw))
-                                                        if ts_raw.parse::<Timestamp>().is_ok() =>
-                                                    {
-                                                        Some(ts_raw)
-                                                    }
-                                                    Ok(_) => None,
-                                                    Err(err) => {
-                                                        tracing::warn!(error = %err, "Ignoring malformed OpenCode budget resetsAt");
-                                                        None
-                                                    }
-                                                };
-                                                items.push(RawUsageItem::Bar {
-                                                    title: label,
-                                                    description: None,
-                                                    mode: RawBarMode::Budget,
-                                                    value: rule.spent_dollars,
-                                                    max: Some(rule.limit_dollars),
-                                                    unit: Some("USD".to_string()),
-                                                    semantics: RawValueSemantics::Used,
-                                                    resets_at,
-                                                });
-                                            }
+                Ok(b_resp) => match read_api_response_optional(b_resp, "OpenCode budgets", true) {
+                    Ok(Some(b_body)) => {
+                        match serde_json::from_str::<Vec<OpencodeBudgetRule>>(&b_body) {
+                            Ok(rules) => {
+                                if let Some(ref mut items) = raw.items {
+                                    for rule in rules {
+                                        if rule.limit_dollars.is_finite()
+                                            && rule.limit_dollars > 0.0
+                                            && rule.spent_dollars.is_finite()
+                                            && rule.spent_dollars >= 0.0
+                                        {
+                                            let label = match rule.scope.as_deref() {
+                                                Some(s) if !s.trim().is_empty() => {
+                                                    format!(
+                                                        "Budget ({})",
+                                                        sanitize_untrusted_text(s, 64)
+                                                    )
+                                                }
+                                                _ => "Budget".to_string(),
+                                            };
+                                            let resets_at = match parse_flexible_timestamp(
+                                                &label,
+                                                rule.resets_at.as_ref(),
+                                            ) {
+                                                Ok(Some(ts_raw))
+                                                    if ts_raw.parse::<Timestamp>().is_ok() =>
+                                                {
+                                                    Some(ts_raw)
+                                                }
+                                                Ok(Some(ts_raw)) => {
+                                                    tracing::warn!(
+                                                        window = %label,
+                                                        raw = %sanitize_untrusted_text(&ts_raw, 96),
+                                                        "Ignoring invalid OpenCode budget resetsAt timestamp"
+                                                    );
+                                                    None
+                                                }
+                                                Ok(None) => None,
+                                                Err(err) => {
+                                                    tracing::warn!(error = %err, "Ignoring malformed OpenCode budget resetsAt");
+                                                    None
+                                                }
+                                            };
+                                            items.push(RawUsageItem::Bar {
+                                                title: label,
+                                                description: None,
+                                                mode: RawBarMode::Budget,
+                                                value: rule.spent_dollars,
+                                                max: Some(rule.limit_dollars),
+                                                unit: Some("USD".to_string()),
+                                                semantics: RawValueSemantics::Used,
+                                                resets_at,
+                                            });
                                         }
                                     }
                                 }
-                                Err(err) => {
-                                    tracing::warn!(error = %err, "Failed to parse OpenCode budgets response");
-                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Failed to parse OpenCode budgets response");
                             }
                         }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "Failed to read OpenCode budgets body");
-                        }
                     }
-                }
-                Ok(b_resp) => {
-                    tracing::warn!(
-                        status = b_resp.status().as_u16(),
-                        "OpenCode budgets endpoint returned non-2xx"
-                    );
-                }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "OpenCode budgets endpoint returned error");
+                    }
+                },
                 Err(err) => {
                     tracing::warn!(error = %err, "OpenCode budgets request failed");
                 }
@@ -211,12 +216,12 @@ pub fn read_opencode_go_token(path: &Path) -> Result<String, ProviderError> {
         ProviderError::MissingSecret("No 'opencode-go' entry in auth.json".into())
     })?;
 
+    let clean_non_empty =
+        |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let token = match entry.auth_type.as_deref() {
-        Some("oauth") => entry.access,
-        _ => entry.key.or(entry.access),
-    }
-    .map(|s| s.trim().to_string())
-    .filter(|s| !s.is_empty());
+        Some("oauth") => clean_non_empty(entry.access),
+        _ => clean_non_empty(entry.key).or_else(|| clean_non_empty(entry.access)),
+    };
 
     token.ok_or_else(|| {
         ProviderError::MissingSecret("Missing 'opencode-go' token in auth.json".into())
@@ -244,11 +249,20 @@ fn parse_opencode_go_raw(raw: &str) -> Result<RawProviderOutput, ProviderError> 
         ("Monthly", parsed.usage.monthly),
     ] {
         let Some(w) = win_opt else { continue };
+        if !w.percent.is_finite() || w.percent < 0.0 {
+            return Err(ProviderError::Parse(format!(
+                "Invalid OpenCode percent for window '{label}'"
+            )));
+        }
         let value = clamp_finite_percent(w.percent);
         let resets_at = match parse_flexible_timestamp(label, w.resets_at.as_ref()) {
             Ok(Some(ts_raw)) if ts_raw.parse::<Timestamp>().is_ok() => Some(ts_raw),
             Ok(Some(ts_raw)) => {
-                tracing::warn!(window = label, raw = %ts_raw, "Ignoring invalid OpenCode resetsAt timestamp");
+                tracing::warn!(
+                    window = label,
+                    raw = %sanitize_untrusted_text(&ts_raw, 96),
+                    "Ignoring invalid OpenCode resetsAt timestamp"
+                );
                 None
             }
             Ok(None) => None,
@@ -302,13 +316,16 @@ fn parse_flexible_timestamp(
                 .or_else(|| {
                     n.as_f64()
                         .filter(|f| {
-                            f.is_finite() && *f >= (i64::MIN as f64) && *f <= (i64::MAX as f64)
+                            f.is_finite()
+                                && f.fract() == 0.0
+                                && *f >= (i64::MIN as f64)
+                                && *f <= (i64::MAX as f64)
                         })
                         .map(|f| f as i64)
                 })
                 .ok_or_else(|| ValidationError::InvalidResetTimestamp {
                     title: title.to_string(),
-                    raw: n.to_string(),
+                    raw: sanitize_untrusted_text(&n.to_string(), 64),
                 })?;
             let ts = if raw_num > 10_000_000_000 {
                 Timestamp::from_millisecond(raw_num)
@@ -317,13 +334,13 @@ fn parse_flexible_timestamp(
             }
             .map_err(|_| ValidationError::InvalidResetTimestamp {
                 title: title.to_string(),
-                raw: n.to_string(),
+                raw: sanitize_untrusted_text(&n.to_string(), 64),
             })?;
             Ok(Some(ts.to_string()))
         }
         Some(other) => Err(ValidationError::InvalidResetTimestamp {
             title: title.to_string(),
-            raw: other.to_string(),
+            raw: json_type_name(other).to_string(),
         }),
     }
 }

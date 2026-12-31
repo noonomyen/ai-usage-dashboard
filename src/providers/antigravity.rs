@@ -7,7 +7,7 @@ use crate::domain::{
     validate_raw_output,
 };
 use crate::providers::{
-    ProviderError, ProviderFetcher, run_command_with_timeout, snap_percent_tolerance,
+    ProviderError, ProviderFetcher, run_isolated_command_with_timeout, snap_percent_tolerance,
 };
 
 pub struct AntigravityFetcher;
@@ -46,7 +46,7 @@ struct AgyBucket {
 impl ProviderFetcher for AntigravityFetcher {
     fn fetch(&self, timeout: Duration) -> Result<ProviderData, ProviderError> {
         let args = vec!["usage".to_string(), "--json".to_string()];
-        let stdout = run_command_with_timeout("agy", &args, &[], timeout)?;
+        let stdout = run_isolated_command_with_timeout("agy", &args, &[], timeout)?;
         parse_agy_usage_json(&stdout)
     }
 }

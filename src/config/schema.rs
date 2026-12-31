@@ -124,7 +124,10 @@ impl Default for SizingConfig {
 
 impl SizingConfig {
     pub fn horizontal_card_width(&self) -> f32 {
-        self.card_width.unwrap_or(340.0).max(220.0)
+        self.card_width
+            .filter(|v| v.is_finite())
+            .unwrap_or(340.0)
+            .max(220.0)
     }
 }
 

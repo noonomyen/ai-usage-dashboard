@@ -2,9 +2,9 @@
 
 All `aiud` files live in the same directory: `~/.config/aiud/` (or `$XDG_CONFIG_HOME/aiud/` when `XDG_CONFIG_HOME` is an absolute path), or next to the path passed to `--config <PATH>`.
 
-- `aiud.json`: dashboard and provider settings (`<= 1 MiB`).
-- `secrets.json`: JSON object (`{"key": "value"}`) holding API tokens. Must be a regular non-symlink file with no group/other permissions (`mode & 0o077 == 0`, i.e. `0600`, `<= 1 MiB`).
-- `colors.json`: dynamic theme palette used when `window.theme` is `"dynamic"` (see [Noctalia Template](noctalia-template.md)).
+- `aiud.json`: dashboard and provider settings (`<= 1 MiB`, symlinks allowed).
+- `secrets.json`: JSON object (`{"key": "value"}`) holding API tokens. Must be a regular non-symlink file with no group/other permissions (`mode & 0o077 == 0`, e.g. `0600`, `<= 1 MiB`).
+- `colors.json`: dynamic theme palette used when `window.theme` is `"dynamic"` (`<= 4 MiB`, symlinks allowed; see [Noctalia Template](noctalia-template.md)). Custom provider `icon` files also allow symlinks (`<= 4 MiB`).
 
 ## Top-Level Fields (`aiud.json`)
 

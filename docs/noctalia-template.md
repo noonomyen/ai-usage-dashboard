@@ -41,5 +41,6 @@ output_path = "$XDG_CONFIG_HOME/aiud/colors.json"
 Note:
 
 - All 17 keys are required (`deny_unknown_fields`); hex values accept `#RRGGBB` or `#RRGGBBAA`.
+- `colors.json` must resolve to a regular file `<= 4 MiB` (symlinks are allowed).
 - Alpha on `window_bg`, `surface_container`, and `surface_container_high` is always controlled by `window.transparent` and `window.opacity` in `aiud.json`.
 - `mode` must be `"dark"` or `"light"` (used for dark/light built-in SVG icon selection).

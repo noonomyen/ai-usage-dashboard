@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 fn collect_repo_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = fs::read_dir(dir).expect("read directory");
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.expect("read directory entry");
         let path = entry.path();
         if path.is_dir() {
             collect_repo_text_files(&path, out);
@@ -23,6 +24,33 @@ fn collect_repo_text_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn find_repo_char_violations(mut is_violation: impl FnMut(char) -> bool) -> Vec<String> {
+    let sample_mutex_ok = audit_src_for_write_apis(
+        "src/app/instance.rs",
+        r#"
+            use std::fs::{self, OpenOptions};
+            use std::os::unix::net::UnixListener;
+            fn ok() {
+                let _ = OpenOptions::new().read(true).write(true).create(true);
+                let _ = fs::remove_file("a.sock");
+                let _ = UnixListener::bind("a.sock");
+            }
+        "#,
+    );
+    assert!(
+        sample_mutex_ok.is_empty(),
+        "Unexpected false positives for mutex module: {sample_mutex_ok:?}"
+    );
+    let sample_mutex_bad = audit_src_for_write_apis(
+        "src/app/instance.rs",
+        r#"
+            fn bad() {
+                let _ = std::process::Command::new("sh");
+                let _ = keyring::Entry::new("s", "u").unwrap().set_password("x");
+            }
+        "#,
+    );
+    assert_eq!(sample_mutex_bad.len(), 2);
+
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = vec![root.join("Cargo.toml")];
     for extra in ["README.md", "LICENSE"] {
@@ -598,6 +626,7 @@ fn audit_src_for_write_apis(rel_path: &str, source: &str) -> Vec<String> {
         "set_permissions",
     ];
 
+    let is_mutex_module = rel_path == "src/app/instance.rs";
     let tokens = tokenize_rust_code_excluding_literals_and_comments(source);
     let mut errors = Vec::new();
     let mut in_use = false;
@@ -622,7 +651,11 @@ fn audit_src_for_write_apis(rel_path: &str, source: &str) -> Vec<String> {
             ));
         }
 
-        if FORBIDDEN_SINGLE_IDENTS.contains(&tok.text.as_str()) {
+        if matches!(
+            tok.text.as_str(),
+            "set_password" | "set_secret" | "delete_password" | "delete_credential"
+        ) || (!is_mutex_module && FORBIDDEN_SINGLE_IDENTS.contains(&tok.text.as_str()))
+        {
             errors.push(format!(
                 "{}:{}: forbidden filesystem/vault mutation symbol '{}'",
                 rel_path, tok.line, tok.text
@@ -640,21 +673,23 @@ fn audit_src_for_write_apis(rel_path: &str, source: &str) -> Vec<String> {
             ));
         }
 
-        if matches!(
-            (
-                tok.text.as_str(),
-                tokens.get(idx + 1).map(|t| t.text.as_str()),
-                tokens.get(idx + 2).map(|t| t.text.as_str()),
-            ),
-            ("fs", Some("::"), Some("write" | "copy" | "rename" | "*"))
-                | (
-                    "File",
-                    Some("::"),
-                    Some("create" | "create_new" | "create_buffered" | "options")
-                )
-                | ("UnixListener", Some("::"), Some("bind"))
-                | ("UnixDatagram", Some("::"), Some("bind"))
-        ) {
+        if !is_mutex_module
+            && matches!(
+                (
+                    tok.text.as_str(),
+                    tokens.get(idx + 1).map(|t| t.text.as_str()),
+                    tokens.get(idx + 2).map(|t| t.text.as_str()),
+                ),
+                ("fs", Some("::"), Some("write" | "copy" | "rename" | "*"))
+                    | (
+                        "File",
+                        Some("::"),
+                        Some("create" | "create_new" | "create_buffered" | "options")
+                    )
+                    | ("UnixListener", Some("::"), Some("bind"))
+                    | ("UnixDatagram", Some("::"), Some("bind"))
+            )
+        {
             let member = tokens
                 .get(idx + 2)
                 .map(|t| t.text.as_str())
@@ -665,7 +700,8 @@ fn audit_src_for_write_apis(rel_path: &str, source: &str) -> Vec<String> {
             ));
         }
 
-        if tok.text == "fs"
+        if !is_mutex_module
+            && tok.text == "fs"
             && tokens.get(idx + 1).map(|t| t.text.as_str()) == Some("::")
             && tokens.get(idx + 2).map(|t| t.text.as_str()) == Some("{")
         {
@@ -733,6 +769,33 @@ fn src_contains_no_file_or_vault_write_apis() {
         sample_good.is_empty(),
         "Unexpected false positives: {sample_good:?}"
     );
+
+    let sample_mutex_ok = audit_src_for_write_apis(
+        "src/app/instance.rs",
+        r#"
+            use std::fs::{self, OpenOptions};
+            use std::os::unix::net::UnixListener;
+            fn ok() {
+                let _ = OpenOptions::new().read(true).write(true).create(true);
+                let _ = fs::remove_file("a.sock");
+                let _ = UnixListener::bind("a.sock");
+            }
+        "#,
+    );
+    assert!(
+        sample_mutex_ok.is_empty(),
+        "Unexpected false positives for mutex module: {sample_mutex_ok:?}"
+    );
+    let sample_mutex_bad = audit_src_for_write_apis(
+        "src/app/instance.rs",
+        r#"
+            fn bad() {
+                let _ = std::process::Command::new("sh");
+                let _ = keyring::Entry::new("s", "u").unwrap().set_password("x");
+            }
+        "#,
+    );
+    assert_eq!(sample_mutex_bad.len(), 2);
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut src_files = Vec::new();

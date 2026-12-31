@@ -1,8 +1,7 @@
 use std::fs;
 use std::io::Write;
-use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{SocketAddr, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -20,18 +19,18 @@ use aiud::config::{
 };
 use aiud::domain::{
     BarMetric, FetchStatus, MetricValue, ProviderContent, ProviderData, format_bar_summary,
-    format_credit_value, format_reset_countdown,
+    format_compact_number, format_credit_value, format_reset_countdown,
 };
 use aiud::providers::ProviderError;
 use aiud::providers::antigravity::parse_agy_usage_json;
 use aiud::providers::custom::parse_and_validate_custom_json;
-use aiud::providers::mistral_vibe::parse_mistral_billing_json;
+use aiud::providers::mistral_vibe::{parse_mistral_billing_json, read_mistral_dotenv_key};
 use aiud::providers::mock::mock_all_states;
 use aiud::providers::opencode::{parse_opencode_go_usage_json, read_opencode_go_token};
 use aiud::providers::vercel_ai_gateway::parse_vercel_credits_json;
 use aiud::ui::assets::{IconCache, load_custom_icon};
 use aiud::ui::components::compute_scroll_step;
-use aiud::ui::theme::DashboardTheme;
+use aiud::ui::theme::{DashboardTheme, read_colors_stamp};
 
 struct TempDirGuard {
     path: PathBuf,
@@ -158,7 +157,19 @@ fn domain_bar_math_and_countdown_formatting() {
     assert_eq!(format_credit_value(3.25, "USD"), "3.25 USD");
     assert_eq!(format_credit_value(40.0, "%"), "40%");
     assert_eq!(format_credit_value(750_000.0, "token"), "750k token");
-    assert_eq!(format_credit_value(1e30, "token"), "1.00e21B token");
+    assert_eq!(format_credit_value(1e30, "token"), "1.00e30 token");
+    assert_eq!(format_compact_number(999_999.999), "1M");
+    assert_eq!(format_compact_number(999_999_999.0), "1B");
+
+    let zero_max_bar = BarMetric::from_budget(10.0, 0.0, "USD".into());
+    assert_eq!(
+        format_bar_summary(&zero_max_bar, BarDirection::Left),
+        "0% left (0 / 0 USD)"
+    );
+    assert_eq!(
+        format_bar_summary(&zero_max_bar, BarDirection::Used),
+        "0% used (0 / 0 USD)"
+    );
 
     let near_empty = BarMetric::from_budget(99.6, 100.0, "USD".into());
     assert_eq!(
@@ -179,7 +190,7 @@ fn domain_bar_math_and_countdown_formatting() {
     );
     assert_eq!(
         format_bar_summary(&overage, BarDirection::Left),
-        "0% left (-20 / 100 USD)"
+        "0% left (0 / 100 USD)"
     );
 
     let ten_pct_left = BarMetric::from_left_fraction(0.10);
@@ -862,6 +873,8 @@ fn read_only_loaders_never_create_or_modify_files() {
     assert_eq!(cfg.providers.len(), 1);
     let secret = load_secret_value("primary", Some(&secrets_path)).expect("load secret");
     assert_eq!(secret, "sk-test-readonly");
+    let vibe_secret = read_mistral_dotenv_key(&vibe_dir.join(".env")).expect("read vibe dotenv");
+    assert_eq!(vibe_secret.as_deref(), Some("readonly-test-key"));
     let theme =
         DashboardTheme::from_config(ThemePreference::Dynamic, Some(&colors_path), true, 0.9)
             .expect("load dynamic theme");
@@ -879,26 +892,32 @@ fn read_only_loaders_never_create_or_modify_files() {
 #[test]
 fn single_instance_mutex_prevents_duplicate_and_toggles_cleanly() {
     let dir = TempDirGuard::new("aiud-scope-test");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
     let cfg_a = dir.path().join("a.json");
     let cfg_b = dir.path().join("b.json");
     fs::write(&cfg_a, "{}").expect("write a");
     fs::write(&cfg_b, "{}").expect("write b");
 
     assert_ne!(
-        InstanceScope::from_runtime(Some(&cfg_a), false),
-        InstanceScope::from_runtime(Some(&cfg_b), false)
+        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), false)
+            .expect("scope a"),
+        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_b), false)
+            .expect("scope b")
     );
     assert_ne!(
-        InstanceScope::from_runtime(Some(&cfg_a), false),
-        InstanceScope::from_runtime(Some(&cfg_a), true)
+        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), false)
+            .expect("scope a real"),
+        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), true)
+            .expect("scope a mock")
     );
 
-    let scope = InstanceScope::for_test("mutex-toggle-flow");
+    let scope = InstanceScope::for_test_in(dir.path(), "mutex-toggle-flow").expect("test scope");
     let primary = match acquire_or_toggle(&scope).expect("first acquire") {
         InstanceAcquire::Primary(m) => m,
         InstanceAcquire::ToggledExisting => panic!("expected first acquire to win primary mutex"),
     };
-    let (signal, handle) = primary.spawn_toggle_listener();
+    assert!(scope.socket_path().exists());
+    let (signal, handle) = primary.spawn_toggle_listener().expect("spawn listener");
     assert!(!signal.is_triggered());
 
     match acquire_or_toggle(&scope).expect("second acquire should toggle existing") {
@@ -909,9 +928,8 @@ fn single_instance_mutex_prevents_duplicate_and_toggles_cleanly() {
     }
 
     assert!(signal.is_triggered());
-    if let Some(join_handle) = handle {
-        join_handle.join().expect("ipc thread join");
-    }
+    handle.join().expect("ipc thread join");
+    assert!(!scope.socket_path().exists());
 
     let waker = std::task::Waker::noop();
     let mut task_cx = std::task::Context::from_waker(waker);
@@ -921,27 +939,38 @@ fn single_instance_mutex_prevents_duplicate_and_toggles_cleanly() {
         std::task::Poll::Ready(())
     ));
 
-    let third = match acquire_or_toggle(&scope).expect("third acquire after toggle off") {
+    let stale_listener =
+        std::os::unix::net::UnixListener::bind(scope.socket_path()).expect("create stale sock");
+    drop(stale_listener);
+    assert!(scope.socket_path().exists());
+
+    let third = match acquire_or_toggle(&scope).expect("third acquire after stale sock") {
         InstanceAcquire::Primary(m) => m,
         InstanceAcquire::ToggledExisting => panic!("expected third acquire to reopen as primary"),
     };
     drop(third);
+    assert!(!scope.socket_path().exists());
 }
 
 #[test]
-fn instance_toggle_rejects_unauthorized_token() {
-    let scope = InstanceScope::for_test("auth-reject-flow");
+fn instance_toggle_rejects_invalid_cmd_and_insecure_dir() {
+    let dir = TempDirGuard::new("aiud-auth-test");
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let scope = InstanceScope::for_test_in(dir.path(), "auth-reject-flow").expect("test scope");
     let primary = match acquire_or_toggle(&scope).expect("first acquire") {
         InstanceAcquire::Primary(m) => m,
         InstanceAcquire::ToggledExisting => panic!("expected primary"),
     };
-    let (signal, handle) = primary.spawn_toggle_listener();
+    let sock_mode = fs::metadata(scope.socket_path())
+        .expect("sock meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(sock_mode & 0o077, 0);
+    let (signal, handle) = primary.spawn_toggle_listener().expect("spawn listener");
 
-    let addr = SocketAddr::from_abstract_name(scope.abstract_name().as_bytes()).expect("addr");
-    let mut bad_stream = UnixStream::connect_addr(&addr).expect("connect raw");
-    bad_stream
-        .write_all(b"TOGGLE wrong_token\n")
-        .expect("send bogus toggle");
+    let mut bad_stream = UnixStream::connect(scope.socket_path()).expect("connect raw");
+    bad_stream.write_all(b"INVALID\n").expect("send bogus cmd");
     drop(bad_stream);
 
     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -952,9 +981,89 @@ fn instance_toggle_rejects_unauthorized_token() {
         InstanceAcquire::Primary(_) => panic!("expected legitimate toggle after rejected probe"),
     }
     assert!(signal.is_triggered());
-    if let Some(join_handle) = handle {
-        join_handle.join().expect("ipc thread join");
+    handle.join().expect("ipc thread join");
+
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    assert!(InstanceScope::for_test_in(dir.path(), "insecure-dir").is_err());
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("restore 0700");
+}
+
+#[test]
+fn regression_fixes_for_validation_dotenv_and_parsers() {
+    let dir = TempDirGuard::new("aiud-regressions");
+    assert!(read_colors_stamp(dir.path()).is_none());
+
+    let nul_cmd = r#"{"providers":[{"type":"custom","command":"/bin/true\u0000x"}]}"#;
+    assert!(parse_and_validate_config(nul_cmd, Path::new("aiud.json")).is_err());
+    let nul_arg = r#"{"providers":[{"type":"custom","command":"/bin/true","args":["a\u0000b"]}]}"#;
+    assert!(parse_and_validate_config(nul_arg, Path::new("aiud.json")).is_err());
+
+    let long_unit = format!(
+        r#"{{"items":[{{"title":"X","kind":"credit","value":1,"unit":"{}"}}]}}"#,
+        "u".repeat(64)
+    );
+    assert!(parse_and_validate_custom_json(&long_unit).is_err());
+
+    let env_path = dir.path().join(".env");
+    fs::write(
+        &env_path,
+        "MISTRAL_API_KEY=old_key\nexport MISTRAL_API_KEY=new_key\n",
+    )
+    .expect("write dotenv");
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+    assert!(matches!(
+        read_mistral_dotenv_key(&env_path),
+        Err(ProviderError::Secrets(
+            SecretsError::InsecurePermissions { .. }
+        ))
+    ));
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+    assert_eq!(
+        read_mistral_dotenv_key(&env_path)
+            .expect("read valid dotenv")
+            .as_deref(),
+        Some("new_key")
+    );
+
+    assert!(parse_opencode_go_usage_json(r#"{"usage":{"rolling":{"percent":-1.0}}}"#).is_err());
+    assert!(
+        parse_mistral_billing_json(Some(
+            r#"{"vibe_budget":{"usage_percentage":-5.0,"included":true}}"#
+        ))
+        .is_err()
+    );
+
+    let obj_err = parse_vercel_credits_json(r#"{"balance":{"nested":"huge"}}"#).unwrap_err();
+    assert!(obj_err.to_string().contains("got object"));
+    assert!(!obj_err.to_string().contains("nested"));
+
+    let missing_used = r#"{
+        "balance": "10",
+        "token_pass": {
+            "granted": "100",
+            "remaining": "50",
+            "window": { "limit": "20" }
+        }
+    }"#;
+    let vp = parse_vercel_credits_json(missing_used).expect("window without used skipped");
+    match vp.content {
+        ProviderContent::Groups(groups) => {
+            assert_eq!(groups[0].items.len(), 1);
+            assert_eq!(groups[0].items[0].title, "Monthly");
+        }
+        _ => panic!("expected groups"),
     }
+
+    let auth_path = dir.path().join("auth.json");
+    fs::write(
+        &auth_path,
+        r#"{"opencode-go":{"type":"api","key":"   ","access":"fallback-token"}}"#,
+    )
+    .expect("write auth");
+    assert_eq!(
+        read_opencode_go_token(&auth_path).expect("fallback to access"),
+        "fallback-token"
+    );
 }
 
 #[test]

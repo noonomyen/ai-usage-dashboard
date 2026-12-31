@@ -47,6 +47,7 @@ pub struct DashboardView {
     needs_scroll_sync: Rc<Cell<bool>>,
     active_display_bounds: Rc<Cell<Option<(f32, f32)>>>,
     last_resized_target: Rc<Cell<Option<(f32, f32)>>>,
+    theme_generation: Rc<Cell<u64>>,
     _theme_watch_task: Option<Task<()>>,
 }
 
@@ -133,6 +134,7 @@ impl DashboardView {
             needs_scroll_sync: Rc::new(Cell::new(false)),
             active_display_bounds: Rc::new(Cell::new(initial_display)),
             last_resized_target: Rc::new(Cell::new(None)),
+            theme_generation: Rc::new(Cell::new(0)),
             _theme_watch_task: None,
         };
 
@@ -210,6 +212,7 @@ impl DashboardView {
     ) {
         let transparent = self.config.window.transparent;
         let opacity = self.config.window.opacity;
+        let theme_gen = Rc::clone(&self.theme_generation);
         let task = cx.spawn_in(window, async move |this, cx| {
             let mut last_stamp = read_colors_stamp(&colors_path);
             let mut retry_pending = false;
@@ -219,6 +222,7 @@ impl DashboardView {
 
                 let path_clone = colors_path.clone();
                 let current_stamp = last_stamp;
+                let observed_gen = theme_gen.get();
                 let checked = cx
                     .background_executor()
                     .spawn(async move {
@@ -256,8 +260,13 @@ impl DashboardView {
 
                 match (stamp, loaded) {
                     (Some(s), Some(new_theme)) => {
+                        if theme_gen.get() != observed_gen {
+                            continue;
+                        }
                         last_stamp = Some(s);
                         retry_pending = false;
+                        let next_gen = observed_gen.wrapping_add(1);
+                        theme_gen.set(next_gen);
                         let res = this.update(cx, |view, cx| {
                             if view.theme != new_theme {
                                 view.theme = new_theme;
@@ -277,8 +286,13 @@ impl DashboardView {
                         }
                     }
                     (None, _) => {
+                        if theme_gen.get() != observed_gen {
+                            continue;
+                        }
                         last_stamp = None;
                         retry_pending = false;
+                        let next_gen = observed_gen.wrapping_add(1);
+                        theme_gen.set(next_gen);
                         let fallback =
                             DashboardTheme::from_mode(ThemeMode::Dark, transparent, opacity);
                         let res = this.update(cx, |view, cx| {
@@ -309,6 +323,9 @@ impl DashboardView {
             if let Some(target_idx) = only_index
                 && idx != target_idx
             {
+                continue;
+            }
+            if only_index.is_some() && self.mock_loading_slots.get(idx).copied() == Some(true) {
                 continue;
             }
             if let Some(slot_gen) = self.mock_generations.get_mut(idx) {
@@ -383,6 +400,10 @@ impl DashboardView {
         let pref = self.config.window.theme;
         let transparent = self.config.window.transparent;
         let opacity = self.config.window.opacity;
+        let next_gen = self.theme_generation.get().wrapping_add(1);
+        self.theme_generation.set(next_gen);
+        let theme_gen = Rc::clone(&self.theme_generation);
+        let colors_path_for_log = colors_path.clone();
         cx.spawn_in(window, async move |this, cx| {
             let reloaded = cx
                 .background_executor()
@@ -393,6 +414,9 @@ impl DashboardView {
 
             match reloaded {
                 Ok(new_theme) => {
+                    if theme_gen.get() != next_gen {
+                        return;
+                    }
                     let _ = this.update(cx, |view, cx| {
                         if view.theme != new_theme {
                             view.theme = new_theme;
@@ -401,7 +425,11 @@ impl DashboardView {
                     });
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "Failed to refresh dynamic theme");
+                    tracing::warn!(
+                        path = %colors_path_for_log.display(),
+                        error = %err,
+                        "Failed to refresh dynamic theme"
+                    );
                 }
             }
         })
@@ -451,6 +479,7 @@ impl DashboardView {
         }
         if self.mock_mode {
             if let Some(delay_ms) = self.mock_delay_ms
+                && self.mock_loading_slots.get(index).copied() != Some(true)
                 && let Some(p) = self.providers.get_mut(index)
             {
                 if matches!(p.status, FetchStatus::Ready(_)) {
@@ -654,9 +683,6 @@ impl DashboardView {
 
 impl Render for DashboardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(bounds) = current_display_bounds(window, cx) {
-            self.active_display_bounds.set(Some(bounds));
-        }
         self.step_animations(window);
         self.scroll.clamp_to_bounds();
 
@@ -681,15 +707,11 @@ impl Render for DashboardView {
             let pending_scroll = Rc::clone(&self.pending_scroll_bottom);
             let needs_sync = Rc::clone(&self.needs_scroll_sync);
 
-            root_base = root_base.on_children_prepainted(move |children_bounds, window, cx| {
+            root_base = root_base.on_children_prepainted(move |children_bounds, window, _cx| {
                 if is_dynamic
                     && let Some(top_bar_bounds) = children_bounds.first()
                     && let Some(list_bounds) = children_bounds.get(1)
                 {
-                    if let Some(b) = current_display_bounds(window, cx) {
-                        display_cell.set(Some(b));
-                    }
-
                     let chrome_w = (f32::from(top_bar_bounds.origin.x) * 2.0).max(0.0);
                     let chrome_h = (f32::from(list_bounds.origin.y)
                         + f32::from(top_bar_bounds.origin.y))

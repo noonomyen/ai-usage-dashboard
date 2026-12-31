@@ -33,15 +33,41 @@ impl SmoothScrollState {
         }
     }
 
+    fn sanitize_offsets(&mut self) -> bool {
+        let mut reset = false;
+        for field in [
+            &mut self.current_x,
+            &mut self.current_y,
+            &mut self.target_x,
+            &mut self.target_y,
+        ] {
+            if !field.is_finite() {
+                *field = 0.0;
+                reset = true;
+            }
+        }
+        if reset {
+            self.animating = false;
+            self.last_tick = None;
+        }
+        reset
+    }
+
+    fn finite_or_zero(v: f32) -> f32 {
+        if v.is_finite() { v } else { 0.0 }
+    }
+
     pub fn on_scroll_wheel(&mut self, event: &ScrollEvent, layout: LayoutDirection) -> bool {
+        let sanitized = self.sanitize_offsets();
         let delta = event.delta.pixel_delta(px(22.));
         let max = self.handle.max_offset();
-        let max_x = f32::from(max.x).max(0.0);
-        let max_y = f32::from(max.y).max(0.0);
+        let max_x = Self::finite_or_zero(f32::from(max.x)).max(0.0);
+        let max_y = Self::finite_or_zero(f32::from(max.y)).max(0.0);
 
         if max_x <= 0.0 && max_y <= 0.0 {
             let handle_off = self.handle.offset();
-            let changed = self.target_x != 0.0
+            let changed = sanitized
+                || self.target_x != 0.0
                 || self.target_y != 0.0
                 || self.current_x != 0.0
                 || self.current_y != 0.0
@@ -62,8 +88,8 @@ impl SmoothScrollState {
 
         if !self.animating {
             let cur = self.handle.offset();
-            self.current_x = f32::from(cur.x);
-            self.current_y = f32::from(cur.y);
+            self.current_x = Self::finite_or_zero(f32::from(cur.x));
+            self.current_y = Self::finite_or_zero(f32::from(cur.y));
             self.target_x = self.current_x;
             self.target_y = self.current_y;
         }
@@ -79,7 +105,7 @@ impl SmoothScrollState {
             && (next_y - self.target_y).abs() < 1e-4
             && !self.animating
         {
-            return false;
+            return sanitized;
         }
 
         self.target_x = next_x;
@@ -92,6 +118,10 @@ impl SmoothScrollState {
     }
 
     pub fn step_animation(&mut self, window: &mut Window) {
+        if self.sanitize_offsets() {
+            self.apply_offset();
+            return;
+        }
         if !self.animating {
             return;
         }
@@ -103,8 +133,8 @@ impl SmoothScrollState {
         self.last_tick = Some(now);
 
         let max = self.handle.max_offset();
-        let max_x = f32::from(max.x).max(0.0);
-        let max_y = f32::from(max.y).max(0.0);
+        let max_x = Self::finite_or_zero(f32::from(max.x)).max(0.0);
+        let max_y = Self::finite_or_zero(f32::from(max.y)).max(0.0);
 
         self.target_x = self.target_x.clamp(-max_x, 0.0);
         self.target_y = self.target_y.clamp(-max_y, 0.0);
@@ -120,20 +150,26 @@ impl SmoothScrollState {
             let alpha = 1.0 - (-20.0 * dt).exp();
             self.current_x += diff_x * alpha;
             self.current_y += diff_y * alpha;
+            if self.sanitize_offsets() {
+                self.apply_offset();
+                return;
+            }
             window.request_animation_frame();
         }
         self.apply_offset();
     }
 
     pub fn clamp_to_bounds(&mut self) {
+        let sanitized = self.sanitize_offsets();
         let max = self.handle.max_offset();
-        let max_x = f32::from(max.x).max(0.0);
-        let max_y = f32::from(max.y).max(0.0);
+        let max_x = Self::finite_or_zero(f32::from(max.x)).max(0.0);
+        let max_y = Self::finite_or_zero(f32::from(max.y)).max(0.0);
         let next_tx = self.target_x.clamp(-max_x, 0.0);
         let next_ty = self.target_y.clamp(-max_y, 0.0);
         let next_cx = self.current_x.clamp(-max_x, 0.0);
         let next_cy = self.current_y.clamp(-max_y, 0.0);
-        if (next_cx - self.current_x).abs() > 0.1
+        if sanitized
+            || (next_cx - self.current_x).abs() > 0.1
             || (next_cy - self.current_y).abs() > 0.1
             || (next_tx - self.target_x).abs() > 0.1
             || (next_ty - self.target_y).abs() > 0.1
@@ -148,8 +184,8 @@ impl SmoothScrollState {
 
     pub fn sync_from_handle(&mut self) {
         let cur = self.handle.offset();
-        self.current_x = f32::from(cur.x);
-        self.current_y = f32::from(cur.y);
+        self.current_x = Self::finite_or_zero(f32::from(cur.x));
+        self.current_y = Self::finite_or_zero(f32::from(cur.y));
         self.target_x = self.current_x;
         self.target_y = self.current_y;
         self.animating = false;

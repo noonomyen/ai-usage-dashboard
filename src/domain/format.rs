@@ -56,7 +56,7 @@ pub fn format_bar_summary(bar: &BarMetric, direction: BarDirection) -> String {
         BarKind::Budget { used, max, unit } => {
             let shown = match direction {
                 BarDirection::Used => *used,
-                BarDirection::Left => *max - *used,
+                BarDirection::Left => (*max - *used).max(0.0),
             };
             format!(
                 "{pct} {suffix} ({} / {} {unit})",
@@ -81,16 +81,19 @@ pub fn format_compact_number(v: f64) -> String {
         return "0".to_string();
     }
     let abs = v.abs();
+    if abs >= 1e12 {
+        return format!("{v:.2e}");
+    }
     if abs >= 1_000_000_000.0 {
-        return format_scaled(v / 1_000_000_000.0, "B");
+        return format_scaled(v / 1_000_000_000.0, "B", None);
     }
     if abs >= 1_000_000.0 {
-        return format_scaled(v / 1_000_000.0, "M");
+        return format_scaled(v / 1_000_000.0, "M", Some((v / 1_000_000_000.0, "B")));
     }
     if abs >= 10_000.0 {
-        return format_scaled(v / 1_000.0, "k");
+        return format_scaled(v / 1_000.0, "k", Some((v / 1_000_000.0, "M")));
     }
-    if (v - v.round()).abs() < 1e-6 && abs < 1e12 {
+    if (v - v.round()).abs() < 1e-6 {
         format!("{}", v.round() as i64)
     } else if abs < 0.01 {
         let s = format!("{v:.3}");
@@ -101,11 +104,14 @@ pub fn format_compact_number(v: f64) -> String {
     }
 }
 
-fn format_scaled(scaled: f64, suffix: &str) -> String {
+fn format_scaled(scaled: f64, suffix: &str, next_unit: Option<(f64, &str)>) -> String {
     let rounded = (scaled * 100.0).round() / 100.0;
-    if rounded.abs() >= 1e12 {
-        format!("{scaled:.2e}{suffix}")
-    } else if (rounded - rounded.round()).abs() < 1e-6 {
+    if rounded.abs() >= 1000.0
+        && let Some((next_scaled, next_suffix)) = next_unit
+    {
+        return format_scaled(next_scaled, next_suffix, None);
+    }
+    if (rounded - rounded.round()).abs() < 1e-6 {
         format!("{}{suffix}", rounded.round() as i64)
     } else {
         let s = format!("{rounded:.2}");

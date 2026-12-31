@@ -9,7 +9,8 @@ use crate::domain::{
     validate_raw_output,
 };
 use crate::providers::{
-    ProviderError, ProviderFetcher, build_http_agent, map_ureq_error, read_api_response,
+    ProviderError, ProviderFetcher, http_deadline, json_type_name, map_ureq_error,
+    read_api_response, remaining_timeout, sanitize_untrusted_text, shared_http_agent,
 };
 
 const VERCEL_CODING_AGENT_CREDITS_URL: &str =
@@ -65,14 +66,19 @@ impl ProviderFetcher for VercelAiGatewayFetcher {
     fn fetch(&self, timeout: Duration) -> Result<ProviderData, ProviderError> {
         let bearer =
             resolve_vercel_api_key(self.secret_key.as_deref(), self.secrets_path.as_deref())?;
-        let agent = build_http_agent(timeout);
+        let deadline = http_deadline(timeout);
+        let req_timeout = remaining_timeout(deadline, timeout)?;
+        let agent = shared_http_agent();
 
         let resp = agent
             .get(VERCEL_CODING_AGENT_CREDITS_URL)
+            .config()
+            .timeout_global(Some(req_timeout))
+            .build()
             .header("Authorization", &format!("Bearer {bearer}"))
             .header("Accept", "application/json")
             .call()
-            .map_err(|e| map_ureq_error("Vercel AI Gateway", &e, timeout))?;
+            .map_err(|e| map_ureq_error("Vercel AI Gateway", &e, req_timeout))?;
 
         let body = read_api_response(resp, "Vercel AI Gateway")?;
         parse_vercel_credits_json(&body)
@@ -210,9 +216,8 @@ fn build_token_pass_items(tp: &VercelTokenPass) -> Result<Vec<RawUsageItem>, Pro
             .used
             .as_ref()
             .map(|v| parse_decimal_value("token_pass.window.used", v))
-            .transpose()?
-            .unwrap_or(0.0);
-        if let Some(max) = limit
+            .transpose()?;
+        if let (Some(max), Some(used)) = (limit, used)
             && max > 0.0
             && used >= 0.0
         {
@@ -258,14 +263,21 @@ fn build_credit_items(balance: Option<f64>, total_used: Option<f64>) -> Vec<RawU
 fn parse_decimal_value(field: &str, val: &serde_json::Value) -> Result<f64, ProviderError> {
     let num = match val {
         serde_json::Value::String(s) => s.trim().parse::<f64>().map_err(|_| {
-            ProviderError::Parse(format!("Invalid decimal '{field}' value: '{}'", s.trim()))
+            ProviderError::Parse(format!(
+                "Invalid decimal '{field}' value: '{}'",
+                sanitize_untrusted_text(s, 64)
+            ))
         })?,
-        serde_json::Value::Number(n) => n
-            .as_f64()
-            .ok_or_else(|| ProviderError::Parse(format!("Invalid numeric '{field}' value: {n}")))?,
+        serde_json::Value::Number(n) => n.as_f64().ok_or_else(|| {
+            ProviderError::Parse(format!(
+                "Invalid numeric '{field}' value: {}",
+                sanitize_untrusted_text(&n.to_string(), 64)
+            ))
+        })?,
         other => {
             return Err(ProviderError::Parse(format!(
-                "Expected string or number for '{field}', got {other}"
+                "Expected string or number for '{field}', got {}",
+                json_type_name(other)
             )));
         }
     };

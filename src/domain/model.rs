@@ -100,7 +100,11 @@ impl BarMetric {
         } else {
             0.0
         };
-        let safe_used = sanitize_non_negative(used);
+        let safe_used = if safe_max > 0.0 {
+            sanitize_non_negative(used)
+        } else {
+            0.0
+        };
         let used_percent = if safe_max > 0.0 {
             let pct = (safe_used / safe_max) * 100.0;
             if pct.is_finite() { pct.max(0.0) } else { 100.0 }
@@ -118,6 +122,9 @@ impl BarMetric {
     }
 
     pub fn display_percent(&self, direction: BarDirection) -> f64 {
+        if matches!(self.kind, BarKind::Budget { max, .. } if !max.is_finite() || max <= 0.0) {
+            return 0.0;
+        }
         let used = sanitize_non_negative(self.used_percent);
         match direction {
             BarDirection::Used => used,
@@ -194,12 +201,21 @@ pub enum RawUsageItem {
     },
 }
 
+const MAX_GROUPS: usize = 64;
+const MAX_ITEMS_PER_GROUP: usize = 128;
+const MAX_TOTAL_ITEMS: usize = 256;
+const MAX_TITLE_BYTES: usize = 128;
+const MAX_DESCRIPTION_BYTES: usize = 256;
+const MAX_UNIT_BYTES: usize = 32;
+
 #[derive(Debug, Error, PartialEq)]
 pub enum ValidationError {
     #[error("Provider output must provide either 'groups' or 'items' (not both and not empty)")]
     InvalidTopLevelShape,
     #[error("{0} must not be empty")]
     EmptyField(&'static str),
+    #[error("{0} exceeds maximum allowed length or count")]
+    LimitExceeded(&'static str),
     #[error("Item '{title}' has non-finite numeric value")]
     NonFiniteNumber { title: String },
     #[error("Item '{title}' has out-of-range percentage {value}")]
@@ -218,11 +234,22 @@ pub fn validate_raw_output(raw: RawProviderOutput) -> Result<ProviderData, Valid
             if groups.is_empty() {
                 return Err(ValidationError::InvalidTopLevelShape);
             }
+            if groups.len() > MAX_GROUPS {
+                return Err(ValidationError::LimitExceeded("groups"));
+            }
+            let mut total_items = 0usize;
             let mut validated_groups = Vec::with_capacity(groups.len());
             for g in groups {
-                let title = require_non_empty(&g.title, "group.title")?;
+                let title = require_non_empty_bounded(&g.title, "group.title", MAX_TITLE_BYTES)?;
                 if g.items.is_empty() {
                     return Err(ValidationError::EmptyField("group.items"));
+                }
+                if g.items.len() > MAX_ITEMS_PER_GROUP {
+                    return Err(ValidationError::LimitExceeded("group.items"));
+                }
+                total_items = total_items.saturating_add(g.items.len());
+                if total_items > MAX_TOTAL_ITEMS {
+                    return Err(ValidationError::LimitExceeded("items"));
                 }
                 let mut items = Vec::with_capacity(g.items.len());
                 for item in g.items {
@@ -230,7 +257,11 @@ pub fn validate_raw_output(raw: RawProviderOutput) -> Result<ProviderData, Valid
                 }
                 validated_groups.push(UsageGroup {
                     title,
-                    description: normalize_opt(g.description),
+                    description: normalize_opt_bounded(
+                        g.description,
+                        "group.description",
+                        MAX_DESCRIPTION_BYTES,
+                    )?,
                     items,
                 });
             }
@@ -239,6 +270,9 @@ pub fn validate_raw_output(raw: RawProviderOutput) -> Result<ProviderData, Valid
         (None, Some(items)) => {
             if items.is_empty() {
                 return Err(ValidationError::InvalidTopLevelShape);
+            }
+            if items.len() > MAX_TOTAL_ITEMS {
+                return Err(ValidationError::LimitExceeded("items"));
             }
             let mut validated_items = Vec::with_capacity(items.len());
             for item in items {
@@ -264,7 +298,7 @@ fn validate_item(raw: RawUsageItem) -> Result<UsageItem, ValidationError> {
             semantics,
             resets_at,
         } => {
-            let title = require_non_empty(&title, "item.title")?;
+            let title = require_non_empty_bounded(&title, "item.title", MAX_TITLE_BYTES)?;
             if !value.is_finite() {
                 return Err(ValidationError::NonFiniteNumber { title });
             }
@@ -286,9 +320,10 @@ fn validate_item(raw: RawUsageItem) -> Result<UsageItem, ValidationError> {
                     if !max_val.is_finite() || max_val <= 0.0 || value < 0.0 {
                         return Err(ValidationError::InvalidBudget { title });
                     }
-                    let unit = normalize_opt(unit).ok_or_else(|| ValidationError::MissingUnit {
-                        title: title.clone(),
-                    })?;
+                    let unit = normalize_opt_bounded(unit, "item.unit", MAX_UNIT_BYTES)?
+                        .ok_or_else(|| ValidationError::MissingUnit {
+                            title: title.clone(),
+                        })?;
                     let used = match semantics {
                         RawValueSemantics::Used => value,
                         RawValueSemantics::Left => (max_val - value).max(0.0),
@@ -299,7 +334,11 @@ fn validate_item(raw: RawUsageItem) -> Result<UsageItem, ValidationError> {
             let resets_at = parse_reset_ts(&title, resets_at)?;
             Ok(UsageItem {
                 title,
-                description: normalize_opt(description),
+                description: normalize_opt_bounded(
+                    description,
+                    "item.description",
+                    MAX_DESCRIPTION_BYTES,
+                )?,
                 metric,
                 resets_at,
             })
@@ -311,17 +350,23 @@ fn validate_item(raw: RawUsageItem) -> Result<UsageItem, ValidationError> {
             unit,
             resets_at,
         } => {
-            let title = require_non_empty(&title, "item.title")?;
+            let title = require_non_empty_bounded(&title, "item.title", MAX_TITLE_BYTES)?;
             if !value.is_finite() {
                 return Err(ValidationError::NonFiniteNumber { title });
             }
-            let unit = normalize_opt(Some(unit)).ok_or_else(|| ValidationError::MissingUnit {
-                title: title.clone(),
-            })?;
+            let unit = normalize_opt_bounded(Some(unit), "item.unit", MAX_UNIT_BYTES)?.ok_or_else(
+                || ValidationError::MissingUnit {
+                    title: title.clone(),
+                },
+            )?;
             let resets_at = parse_reset_ts(&title, resets_at)?;
             Ok(UsageItem {
                 title,
-                description: normalize_opt(description),
+                description: normalize_opt_bounded(
+                    description,
+                    "item.description",
+                    MAX_DESCRIPTION_BYTES,
+                )?,
                 metric: MetricValue::Credit {
                     amount: value,
                     unit,
@@ -332,36 +377,69 @@ fn validate_item(raw: RawUsageItem) -> Result<UsageItem, ValidationError> {
     }
 }
 
-fn require_non_empty(s: &str, field: &'static str) -> Result<String, ValidationError> {
+fn require_non_empty_bounded(
+    s: &str,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<String, ValidationError> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
         Err(ValidationError::EmptyField(field))
+    } else if trimmed.len() > max_bytes {
+        Err(ValidationError::LimitExceeded(field))
     } else {
         Ok(trimmed.to_string())
     }
 }
 
-fn normalize_opt(opt: Option<String>) -> Option<String> {
-    opt.and_then(|s| {
-        let t = s.trim();
-        if t.is_empty() {
-            None
-        } else {
-            Some(t.to_string())
+fn normalize_opt_bounded(
+    opt: Option<String>,
+    field: &'static str,
+    max_bytes: usize,
+) -> Result<Option<String>, ValidationError> {
+    match opt {
+        None => Ok(None),
+        Some(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else if t.len() > max_bytes {
+                Err(ValidationError::LimitExceeded(field))
+            } else {
+                Ok(Some(t.to_string()))
+            }
         }
-    })
+    }
+}
+
+fn sanitize_ts_preview(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let max_bytes = 96;
+    if cleaned.len() <= max_bytes {
+        cleaned
+    } else {
+        let mut end = max_bytes;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", cleaned.get(..end).unwrap_or(""))
+    }
 }
 
 fn parse_reset_ts(title: &str, raw: Option<String>) -> Result<Option<Timestamp>, ValidationError> {
-    match normalize_opt(raw) {
-        None => Ok(None),
-        Some(s) => {
+    match normalize_opt_bounded(raw, "item.resets_at", MAX_DESCRIPTION_BYTES) {
+        Ok(None) => Ok(None),
+        Ok(Some(s)) => {
             s.parse::<Timestamp>()
                 .map(Some)
                 .map_err(|_| ValidationError::InvalidResetTimestamp {
                     title: title.to_string(),
-                    raw: s,
+                    raw: sanitize_ts_preview(&s),
                 })
         }
+        Err(_) => Err(ValidationError::LimitExceeded("item.resets_at")),
     }
 }

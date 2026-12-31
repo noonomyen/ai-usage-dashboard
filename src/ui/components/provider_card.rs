@@ -82,6 +82,7 @@ pub fn render_provider_card(
         .bg(theme.surface_container)
         .border_1()
         .border_color(theme.outline_variant)
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.))
