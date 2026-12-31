@@ -1,0 +1,43 @@
+[package]
+name = "aiud"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+description = "Lightweight AI Dashboard for Wayland desktop"
+
+[lib]
+name = "aiud"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aiud"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["wayland"] }
+image = { version = "0.25.1", default-features = false, features = ["png", "jpeg", "webp"] }
+jiff = "0.2"
+keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust"] }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.13"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", features = ["json"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+clone_on_ref_ptr = "warn"
+large_enum_variant = "warn"
+needless_pass_by_value = "warn"
