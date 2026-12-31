@@ -893,21 +893,22 @@ fn read_only_loaders_never_create_or_modify_files() {
 fn single_instance_mutex_prevents_duplicate_and_toggles_cleanly() {
     let dir = TempDirGuard::new("aiud-scope-test");
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+    let uid = std::os::unix::fs::MetadataExt::uid(&fs::metadata(dir.path()).expect("dir meta"));
     let cfg_a = dir.path().join("a.json");
     let cfg_b = dir.path().join("b.json");
     fs::write(&cfg_a, "{}").expect("write a");
     fs::write(&cfg_b, "{}").expect("write b");
 
     assert_ne!(
-        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), false)
+        InstanceScope::from_parts_in_dir(dir.path(), uid, "wayland-1", Some(&cfg_a), false)
             .expect("scope a"),
-        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_b), false)
+        InstanceScope::from_parts_in_dir(dir.path(), uid, "wayland-1", Some(&cfg_b), false)
             .expect("scope b")
     );
     assert_ne!(
-        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), false)
+        InstanceScope::from_parts_in_dir(dir.path(), uid, "wayland-1", Some(&cfg_a), false)
             .expect("scope a real"),
-        InstanceScope::from_parts_in_dir(dir.path(), 1000, "wayland-1", Some(&cfg_a), true)
+        InstanceScope::from_parts_in_dir(dir.path(), uid, "wayland-1", Some(&cfg_a), true)
             .expect("scope a mock")
     );
 
