@@ -20,7 +20,7 @@ flowchart LR
    - Second launch sends `TOGGLE <token>` and exits; the running instance drops the listener, closes its window, and exits.
 2. **Read-only configuration** (`src/config/`):
    - Reads `aiud.json`, `secrets.json` (`0600`), and `colors.json` from `~/.config/aiud/` (or sibling directory of `--config`); `secrets.json` is read lazily by `aiud-fetch` workers.
-   - `aiud` never writes, creates, locks, or modifies files or OS keyring entries (enforced statically in `tests/logic_tests.rs`).
+   - `aiud` never writes, creates, locks, or modifies files or OS keyring entries (enforced statically in `tests/code_quality.rs`).
 3. **Window startup & theme** (`src/main.rs`, `src/ui/theme.rs`):
    - Opens a Wayland `wlr-layer-shell` window (`fixed`) or standard window (`floating`) immediately with skeleton placeholders.
    - In `dynamic` theme mode, spawns a 250ms watcher on `colors.json` and falls back to Dark mode if `colors.json` is missing or deleted.

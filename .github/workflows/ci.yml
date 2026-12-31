@@ -28,6 +28,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            build-essential \
             pkg-config \
             cmake \
             libxkbcommon-dev \
@@ -43,6 +44,8 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-deps-v1
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -50,8 +53,11 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      - name: Compile check
-        run: cargo check --all-targets --locked
+      - name: Build binary
+        run: cargo build --bin aiud --locked
+
+      - name: Compile all test targets
+        run: cargo test --no-run --all-targets --locked
 
       - name: Run non-render tests
-        run: cargo test --lib --test logic_tests --locked
+        run: cargo test --lib --test logic_tests --test code_quality --locked
